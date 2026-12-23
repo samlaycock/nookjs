@@ -12,5 +12,6 @@ Async generator functions (`async function*`) that produce async iterators via `
 
 ## Gotchas
 
+- Calling `next()`, `throw()`, or `return()` while the generator is running queues the request and settles it in call order.
 - Async generators cannot be invoked from `evaluate()` (sync mode).
 - No prototype chain or `instanceof` behavior on async generator objects.
