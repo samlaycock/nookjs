@@ -2,6 +2,7 @@ import { describe, it, test, expect, beforeEach } from "bun:test";
 
 import { Interpreter } from "../src/interpreter";
 import { BufferAPI, ES2024, preset } from "../src/presets";
+import { createSandbox } from "../src/sandbox";
 
 describe("Async", () => {
   describe("ES2017", () => {
@@ -1309,6 +1310,192 @@ describe("Async", () => {
             run()
           `);
           expect(result).toEqual([42, 43, true]);
+        });
+
+        describe("queued concurrent requests", () => {
+          test("queues concurrent next() calls and resolves them in order", async () => {
+            const sandbox = createSandbox({ env: "es2024" });
+            const iterator = await sandbox.run<any>(
+              "async function* g() { yield 1; yield 2; } g()",
+            );
+
+            const results = await Promise.all([iterator.next(), iterator.next(), iterator.next()]);
+
+            expect(results).toEqual([
+              { value: 1, done: false },
+              { value: 2, done: false },
+              { value: undefined, done: true },
+            ]);
+          });
+
+          test("queues return() and later next() behind an in-flight next()", async () => {
+            let release = () => {};
+            const gate = new Promise<void>((resolve) => {
+              release = resolve;
+            });
+            const sandbox = createSandbox({
+              env: "es2024",
+              globals: { wait: () => gate },
+            });
+            const iterator = await sandbox.run<any>(`
+              async function* g() {
+                await wait();
+                yield 1;
+                yield 2;
+              }
+              g()
+            `);
+
+            const first = iterator.next();
+            const second = iterator.return(9);
+            const third = iterator.next();
+            let thirdSettled = false;
+            void third.then(() => {
+              thirdSettled = true;
+            });
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(thirdSettled).toBe(false);
+
+            release();
+            const results = await Promise.all([first, second, third]);
+
+            expect(results).toEqual([
+              { value: 1, done: false },
+              { value: 9, done: true },
+              { value: undefined, done: true },
+            ]);
+          });
+
+          test("queues throw() behind an in-flight next() and rejects only that request", async () => {
+            const sandbox = createSandbox({ env: "es2024" });
+            const iterator = await sandbox.run<any>(
+              "async function* g() { yield 1; yield 2; } g()",
+            );
+
+            const results = await Promise.allSettled([
+              iterator.next(),
+              iterator.throw(new Error("boom")),
+              iterator.next(),
+            ]);
+
+            expect(results[0]).toEqual({
+              status: "fulfilled",
+              value: { value: 1, done: false },
+            });
+            expect(results[1].status).toBe("rejected");
+            expect((results[1] as PromiseRejectedResult).reason.message).toBe("boom");
+            expect(results[2]).toEqual({
+              status: "fulfilled",
+              value: { value: undefined, done: true },
+            });
+          });
+
+          test("queues threw errors caught inside the generator before later next() calls", async () => {
+            const sandbox = createSandbox({ env: "es2024" });
+            const iterator = await sandbox.run<any>(`
+              async function* g() {
+                try {
+                  yield 1;
+                  yield 2;
+                } catch (error) {
+                  yield "caught:" + error;
+                }
+              }
+              g()
+            `);
+
+            const results = await Promise.all([
+              iterator.next(),
+              iterator.throw("boom"),
+              iterator.next(),
+            ]);
+
+            expect(results).toEqual([
+              { value: 1, done: false },
+              { value: "caught:boom", done: false },
+              { value: undefined, done: true },
+            ]);
+          });
+
+          test("queues requests behind an awaited host value", async () => {
+            let release = () => {};
+            const gate = new Promise<void>((resolve) => {
+              release = resolve;
+            });
+            const sandbox = createSandbox({
+              env: "es2024",
+              globals: { wait: () => gate },
+            });
+            const iterator = await sandbox.run<any>(`
+              async function* g() {
+                await wait();
+                yield "a";
+                yield "b";
+              }
+              g()
+            `);
+
+            const first = iterator.next();
+            const second = iterator.next();
+            release();
+            const results = await Promise.all([first, second]);
+
+            expect(results).toEqual([
+              { value: "a", done: false },
+              { value: "b", done: false },
+            ]);
+          });
+
+          test("awaits a returned promise after completion and holds later queued requests", async () => {
+            const sandbox = createSandbox({ env: "es2024" });
+            const iterator = await sandbox.run<any>("async function* g() { yield 1; } g()");
+            await iterator.next();
+            await iterator.next();
+
+            let release = () => {};
+            const pending = new Promise<number>((resolve) => {
+              release = () => resolve(9);
+            });
+            const returned = iterator.return(pending);
+            const later = iterator.next();
+            let laterSettled = false;
+            void later.then(() => {
+              laterSettled = true;
+            });
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(laterSettled).toBe(false);
+
+            release();
+            const results = await Promise.all([returned, later]);
+
+            expect(results).toEqual([
+              { value: 9, done: true },
+              { value: undefined, done: true },
+            ]);
+          });
+
+          test("passes falsey throw values through after completion", async () => {
+            const sandbox = createSandbox({ env: "es2024" });
+            const iterator = await sandbox.run<any>("async function* g() { yield 1; } g()");
+            await iterator.next();
+            await iterator.next();
+
+            const reasons = [0, false, "", null, undefined];
+            const results = await Promise.all(
+              reasons.map((reason) =>
+                iterator.throw(reason).then(
+                  () => ({ status: "fulfilled" as const, reason: undefined }),
+                  (error: unknown) => ({ status: "rejected" as const, reason: error }),
+                ),
+              ),
+            );
+
+            expect(results).toEqual(
+              reasons.map((reason) => ({ status: "rejected" as const, reason })),
+            );
+          });
         });
       });
 

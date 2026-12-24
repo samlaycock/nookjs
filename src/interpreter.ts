@@ -1113,12 +1113,23 @@ class GeneratorValue extends BaseGeneratorValue {
   }
 }
 
+type AsyncGeneratorRequestMethod = "next" | "throw" | "return";
+
+interface AsyncGeneratorRequest {
+  method: AsyncGeneratorRequestMethod;
+  arg: any;
+  resolve: (result: IteratorResult<any>) => void;
+  reject: (error: any) => void;
+}
+
 /**
  * Represents an async generator instance created by calling an async generator function.
  * Implements the async iterator protocol with next(), return(), and throw().
  */
 class AsyncGeneratorValue extends BaseGeneratorValue {
   private nativeGenerator: AsyncGenerator<any, any, any> | null = null;
+  private requestQueue: AsyncGeneratorRequest[] = [];
+  private processingRequest = false;
 
   constructor(
     fn: FunctionValue,
@@ -1779,22 +1790,84 @@ class AsyncGeneratorValue extends BaseGeneratorValue {
     }
   }
 
-  async next(value?: any): Promise<IteratorResult<any>> {
-    if (this.state === "completed") {
-      return { done: true, value: undefined };
+  next(value?: any): Promise<IteratorResult<any>> {
+    return this.enqueueRequest("next", value);
+  }
+
+  return(value?: any): Promise<IteratorResult<any>> {
+    return this.enqueueRequest("return", value);
+  }
+
+  throw(error?: any): Promise<IteratorResult<any>> {
+    return this.enqueueRequest("throw", error);
+  }
+
+  /**
+   * Queue a request so concurrent next()/throw()/return() calls are processed in order,
+   * matching native async generator semantics.
+   */
+  private enqueueRequest(
+    method: AsyncGeneratorRequestMethod,
+    arg: any,
+  ): Promise<IteratorResult<any>> {
+    return new Promise((resolve, reject) => {
+      this.requestQueue.push({ method, arg, resolve, reject });
+      this.drainRequestQueue();
+    });
+  }
+
+  private drainRequestQueue(): void {
+    if (this.processingRequest) {
+      return;
     }
-    if (this.state === "executing") {
-      throw new InterpreterError("Generator is already executing");
+    const request = this.requestQueue.shift();
+    if (!request) {
+      return;
+    }
+    this.processingRequest = true;
+    this.processRequest(request).then(
+      (result) => {
+        request.resolve(result);
+        this.finishRequest();
+      },
+      (error) => {
+        request.reject(error);
+        this.finishRequest();
+      },
+    );
+  }
+
+  private finishRequest(): void {
+    this.processingRequest = false;
+    this.drainRequestQueue();
+  }
+
+  private async processRequest(request: AsyncGeneratorRequest): Promise<IteratorResult<any>> {
+    if (this.state === "completed") {
+      return this.completedRequestResult(request);
     }
 
+    this.state = "executing";
     try {
-      this.state = "executing";
+      if (request.method === "throw" && !this.nativeGenerator) {
+        this.state = "completed";
+        throw request.arg || new Error("Generator throw");
+      }
       if (!this.nativeGenerator) {
         this.nativeGenerator = this.createExecutionGenerator();
       }
 
-      const result = await this.nativeGenerator.next(value);
+      const result: IteratorResult<any> =
+        request.method === "next"
+          ? await this.nativeGenerator.next(request.arg)
+          : request.method === "return"
+            ? await this.nativeGenerator.return(request.arg)
+            : await this.nativeGenerator.throw(request.arg);
+
       this.state = result.done ? "completed" : "suspended-yield";
+      if (request.method === "return" && isControlFlowKind(result.value, "return")) {
+        return { done: result.done, value: result.value.value };
+      }
       return result;
     } catch (e) {
       this.state = "completed";
@@ -1802,30 +1875,16 @@ class AsyncGeneratorValue extends BaseGeneratorValue {
     }
   }
 
-  async return(value?: any): Promise<IteratorResult<any>> {
-    this.state = "completed";
-    const result = (await this.nativeGenerator?.return?.(value)) || {
-      done: true,
-      value,
-    };
-    if (isControlFlowKind(result.value, "return")) {
-      return { done: result.done, value: result.value.value };
+  private async completedRequestResult(
+    request: AsyncGeneratorRequest,
+  ): Promise<IteratorResult<any>> {
+    if (request.method === "return") {
+      return { done: true, value: await request.arg };
     }
-    return result;
-  }
-
-  async throw(error?: any): Promise<IteratorResult<any>> {
-    if (this.nativeGenerator) {
-      const result = (await this.nativeGenerator.throw?.(error)) || {
-        done: true,
-        value: undefined,
-      };
-      // Update state based on result - if caught inside, generator continues
-      this.state = result.done ? "completed" : "suspended-yield";
-      return result;
+    if (request.method === "throw") {
+      throw this.nativeGenerator ? request.arg : request.arg || new Error("Generator throw");
     }
-    this.state = "completed";
-    throw error || new Error("Generator throw");
+    return { done: true, value: undefined };
   }
 
   /**
