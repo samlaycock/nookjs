@@ -1857,14 +1857,12 @@ class AsyncGeneratorValue extends BaseGeneratorValue {
         this.nativeGenerator = this.createExecutionGenerator();
       }
 
-      let result: IteratorResult<any>;
-      if (request.method === "next") {
-        result = await this.nativeGenerator.next(request.arg);
-      } else if (request.method === "return") {
-        result = await this.nativeGenerator.return(request.arg);
-      } else {
-        result = await this.nativeGenerator.throw(request.arg);
-      }
+      const result: IteratorResult<any> =
+        request.method === "next"
+          ? await this.nativeGenerator.next(request.arg)
+          : request.method === "return"
+            ? await this.nativeGenerator.return(request.arg)
+            : await this.nativeGenerator.throw(request.arg);
 
       this.state = result.done ? "completed" : "suspended-yield";
       if (request.method === "return" && isControlFlowKind(result.value, "return")) {
@@ -1877,12 +1875,14 @@ class AsyncGeneratorValue extends BaseGeneratorValue {
     }
   }
 
-  private completedRequestResult(request: AsyncGeneratorRequest): IteratorResult<any> {
+  private async completedRequestResult(
+    request: AsyncGeneratorRequest,
+  ): Promise<IteratorResult<any>> {
     if (request.method === "return") {
-      return { done: true, value: request.arg };
+      return { done: true, value: await request.arg };
     }
     if (request.method === "throw") {
-      throw request.arg || new Error("Generator throw");
+      throw this.nativeGenerator ? request.arg : request.arg || new Error("Generator throw");
     }
     return { done: true, value: undefined };
   }

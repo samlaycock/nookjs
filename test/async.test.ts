@@ -1446,6 +1446,56 @@ describe("Async", () => {
               { value: "b", done: false },
             ]);
           });
+
+          test("awaits a returned promise after completion and holds later queued requests", async () => {
+            const sandbox = createSandbox({ env: "es2024" });
+            const iterator = await sandbox.run<any>("async function* g() { yield 1; } g()");
+            await iterator.next();
+            await iterator.next();
+
+            let release = () => {};
+            const pending = new Promise<number>((resolve) => {
+              release = () => resolve(9);
+            });
+            const returned = iterator.return(pending);
+            const later = iterator.next();
+            let laterSettled = false;
+            void later.then(() => {
+              laterSettled = true;
+            });
+            await Promise.resolve();
+            await Promise.resolve();
+            expect(laterSettled).toBe(false);
+
+            release();
+            const results = await Promise.all([returned, later]);
+
+            expect(results).toEqual([
+              { value: 9, done: true },
+              { value: undefined, done: true },
+            ]);
+          });
+
+          test("passes falsey throw values through after completion", async () => {
+            const sandbox = createSandbox({ env: "es2024" });
+            const iterator = await sandbox.run<any>("async function* g() { yield 1; } g()");
+            await iterator.next();
+            await iterator.next();
+
+            const reasons = [0, false, "", null, undefined];
+            const results = await Promise.all(
+              reasons.map((reason) =>
+                iterator.throw(reason).then(
+                  () => ({ status: "fulfilled" as const, reason: undefined }),
+                  (error: unknown) => ({ status: "rejected" as const, reason: error }),
+                ),
+              ),
+            );
+
+            expect(results).toEqual(
+              reasons.map((reason) => ({ status: "rejected" as const, reason })),
+            );
+          });
         });
       });
 
