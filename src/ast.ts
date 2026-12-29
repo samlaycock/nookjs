@@ -536,6 +536,10 @@ type TokenType = (typeof TOKEN)[keyof typeof TOKEN];
 
 const IDENTIFIER_START_REGEX = /^[$_\p{ID_Start}]$/u;
 const IDENTIFIER_CONTINUE_REGEX = /^[$_\u200c\u200d\p{ID_Continue}]$/u;
+const WHITESPACE_REGEX = /\s/u;
+
+const isLineTerminator = (code: number): boolean =>
+  code === 10 || code === 13 || code === 0x2028 || code === 0x2029;
 
 const isAsciiIdentifierStart = (code: number): boolean =>
   (code >= 97 && code <= 122) || (code >= 65 && code <= 90) || code === 95 || code === 36;
@@ -653,6 +657,20 @@ export class ParseError extends Error {
   }
 }
 
+interface TokenizerSnapshot {
+  readonly index: number;
+  readonly line: number;
+  readonly currentLine: number;
+  readonly currentType: TokenType;
+  readonly currentValue: string;
+  readonly currentLineBreakBefore: boolean;
+  readonly lookaheadLine: number;
+  readonly lookaheadType: TokenType;
+  readonly lookaheadValue: string;
+  readonly lookaheadLineBreakBefore: boolean;
+  readonly hasLookahead: boolean;
+}
+
 class Tokenizer {
   private readonly input: string;
   private index = 0;
@@ -665,8 +683,10 @@ class Tokenizer {
   private lookaheadLineBreakBefore = false;
   private hasLookahead = false;
   private readonly profiler?: { tokens: number; tokenizeMs: number };
+  // Scanning a multiline token or peeking ahead must not move the current token.
+  private line = 1;
+  private lookaheadLine = 1;
   currentLine = 1;
-  currentColumn = 1;
 
   constructor(input: string, profiler?: { tokens: number; tokenizeMs: number }) {
     this.input = input;
@@ -696,6 +716,7 @@ class Tokenizer {
 
   next(): TokenType {
     if (this.hasLookahead) {
+      this.currentLine = this.lookaheadLine;
       this.currentType = this.lookaheadType;
       this.currentValue = this.lookaheadValue;
       this.currentLineBreakBefore = this.lookaheadLineBreakBefore;
@@ -726,18 +747,12 @@ class Tokenizer {
   }
 
   // Save enough lexer state to allow parser backtracking (e.g. arrow lookahead).
-  snapshot(): {
-    index: number;
-    currentType: TokenType;
-    currentValue: string;
-    currentLineBreakBefore: boolean;
-    lookaheadType: TokenType;
-    lookaheadValue: string;
-    lookaheadLineBreakBefore: boolean;
-    hasLookahead: boolean;
-  } {
+  snapshot(): TokenizerSnapshot {
     return {
       index: this.index,
+      line: this.line,
+      currentLine: this.currentLine,
+      lookaheadLine: this.lookaheadLine,
       currentType: this.currentType,
       currentValue: this.currentValue,
       currentLineBreakBefore: this.currentLineBreakBefore,
@@ -749,17 +764,11 @@ class Tokenizer {
   }
 
   // Restore a snapshot taken by snapshot().
-  restore(snapshot: {
-    index: number;
-    currentType: TokenType;
-    currentValue: string;
-    currentLineBreakBefore: boolean;
-    lookaheadType: TokenType;
-    lookaheadValue: string;
-    lookaheadLineBreakBefore: boolean;
-    hasLookahead: boolean;
-  }): void {
+  restore(snapshot: TokenizerSnapshot): void {
     this.index = snapshot.index;
+    this.line = snapshot.line;
+    this.currentLine = snapshot.currentLine;
+    this.lookaheadLine = snapshot.lookaheadLine;
     this.currentType = snapshot.currentType;
     this.currentValue = snapshot.currentValue;
     this.currentLineBreakBefore = snapshot.currentLineBreakBefore;
@@ -897,6 +906,10 @@ class Tokenizer {
         segmentStart = this.index;
         continue;
       }
+      if (isLineTerminator(code)) {
+        this.advanceLine();
+        continue;
+      }
       this.index += 1;
     }
 
@@ -908,6 +921,10 @@ class Tokenizer {
     const input = this.input;
     const start = this.index;
     this.index += 1;
+    if (isLineTerminator(input.charCodeAt(this.index))) {
+      this.advanceLine();
+      return { raw: input.slice(start, this.index), cooked: "" };
+    }
     const ch = input[this.index] ?? "";
     this.index += 1;
 
@@ -929,9 +946,6 @@ class Tokenizer {
       case "x":
         return this.readHexEscapeSequence(start);
       default:
-        if (ch === "\n") {
-          return { raw: "\\\n", cooked: "\n" };
-        }
         return { raw: input.slice(start, this.index), cooked: ch };
     }
   }
@@ -941,6 +955,10 @@ class Tokenizer {
     const input = this.input;
     const start = this.index;
     this.index += 1;
+    if (isLineTerminator(input.charCodeAt(this.index))) {
+      this.advanceLine();
+      return "";
+    }
     const ch = input[this.index] ?? "";
     this.index += 1;
 
@@ -962,7 +980,7 @@ class Tokenizer {
       case "x":
         return this.readHexEscapeSequence(start).cooked;
       default:
-        return ch === "\n" ? "\n" : ch;
+        return ch;
     }
   }
 
@@ -1035,6 +1053,11 @@ class Tokenizer {
     const input = this.input;
     const length = input.length;
     const lineBreakBefore = this.skipWhitespaceAndComments();
+    if (setCurrent) {
+      this.currentLine = this.line;
+    } else {
+      this.lookaheadLine = this.line;
+    }
 
     if (this.index >= length) {
       this.setToken(setCurrent, TOKEN.EOF, "", lineBreakBefore);
@@ -1105,15 +1128,11 @@ class Tokenizer {
     type: TokenType,
     value: string,
     lineBreakBefore: boolean,
-    column?: number,
   ): void {
     if (setCurrent) {
       this.currentType = type;
       this.currentValue = value;
       this.currentLineBreakBefore = lineBreakBefore;
-      if (column !== undefined) {
-        this.currentColumn = column;
-      }
       return;
     }
     this.lookaheadType = type;
@@ -1131,84 +1150,56 @@ class Tokenizer {
     this.profiler.tokenizeMs += elapsed;
   }
 
+  private advanceLine(): void {
+    // A CRLF pair is one line terminator sequence.
+    const crlf =
+      this.input.charCodeAt(this.index) === 13 && this.input.charCodeAt(this.index + 1) === 10;
+    this.index += crlf ? 2 : 1;
+    this.line += 1;
+  }
+
   private skipWhitespaceAndComments(): boolean {
-    let lineBreak = false;
+    const firstLine = this.line;
     const input = this.input;
-    const length = input.length;
-    let index = this.index;
-
-    while (index < length) {
-      const code = input.charCodeAt(index);
-      switch (code) {
-        case 32: // space
-        case 9: // \t
-          index += 1;
-          this.currentColumn++;
-          continue;
-        case 13: // \r
-          index += 1;
-          this.currentColumn++;
-          if (index < length && input.charCodeAt(index) === 10) {
-            index++;
-            this.currentColumn++;
-          }
-          lineBreak = true;
-          this.currentLine = 1;
-          this.currentColumn = 1;
-          continue;
-        case 10: // \n
-          lineBreak = true;
-          this.currentLine++;
-          index += 1;
-          this.currentColumn = 1;
-          continue;
-        case 47: {
-          const next = input.charCodeAt(index + 1);
-          if (next === 47) {
-            const end = input.indexOf("\n", index + 2);
-            if (end === -1) {
-              this.index = length;
-              return lineBreak;
-            }
-            lineBreak = true;
-            this.currentLine++;
-            index = end + 1;
-            this.currentColumn = 1;
-            continue;
-          }
-          if (next === 42) {
-            const end = input.indexOf("*/", index + 2);
-            if (end === -1) {
-              for (let i = index + 2; i < length; i++) {
-                if (input.charCodeAt(i) === 10) {
-                  lineBreak = true;
-                  this.currentLine++;
-                }
-              }
-              this.index = length;
-              return lineBreak;
-            }
-            for (let i = index + 2; i < end; i++) {
-              if (input.charCodeAt(i) === 10) {
-                lineBreak = true;
-                this.currentLine++;
-              }
-            }
-            index = end + 2;
-            this.currentColumn = index - input.lastIndexOf("\n", index - 1);
-            continue;
-          }
-          break;
-        }
-        default:
-          break;
+    while (this.index < input.length) {
+      const code = input.charCodeAt(this.index);
+      if (code === 32 || code === 9 || code === 11 || code === 12) {
+        this.index += 1;
+        continue;
       }
-      break;
-    }
+      if (isLineTerminator(code)) {
+        this.advanceLine();
+        continue;
+      }
+      if (code > 127 && WHITESPACE_REGEX.test(input[this.index]!)) {
+        this.index += 1;
+        continue;
+      }
+      if (code !== 47) break;
 
-    this.index = index;
-    this.currentColumn = index - input.lastIndexOf("\n", index - 1);
-    return lineBreak;
+      const next = input.charCodeAt(this.index + 1);
+      if (next === 47) {
+        this.index += 2;
+        while (this.index < input.length && !isLineTerminator(input.charCodeAt(this.index))) {
+          this.index += 1;
+        }
+        continue;
+      }
+      if (next !== 42) break;
+
+      this.index += 2;
+      const end = input.indexOf("*/", this.index);
+      const stop = end === -1 ? input.length : end;
+      while (this.index < stop) {
+        if (isLineTerminator(input.charCodeAt(this.index))) {
+          this.advanceLine();
+        } else {
+          this.index += 1;
+        }
+      }
+      if (end !== -1) this.index += 2;
+    }
+    return this.line !== firstLine;
   }
 
   private readIdentifier(): string {
@@ -1225,7 +1216,7 @@ class Tokenizer {
           index += 1;
           continue;
         }
-        if (code === 92 || code > 127) {
+        if (code === 92 || (code > 127 && !WHITESPACE_REGEX.test(input[index]!))) {
           this.index = index;
           return this.readIdentifierSlow(start, input.slice(start, index));
         }
@@ -1258,7 +1249,7 @@ class Tokenizer {
         value += input.slice(asciiStart, this.index);
         continue;
       }
-      if (code === 92 || code > 127) {
+      if (code === 92 || (code > 127 && !WHITESPACE_REGEX.test(input[this.index]!))) {
         value += this.readIdentifierChar(false);
         continue;
       }
@@ -1394,12 +1385,12 @@ class Tokenizer {
         this.index = index + 1;
         return value;
       }
-      if (code === 92) {
-        // Fall back to the slower path only when escapes are present.
+      if (code === 92 || code === 0x2028 || code === 0x2029) {
+        // Let the slow path count lines once, including escapes after a separator.
         this.index = start - 1;
         return this.readStringWithEscapes(quoteCode);
       }
-      if (code === 10) {
+      if (code === 10 || code === 13) {
         throw new ParseError("Unterminated string literal");
       }
       index += 1;
@@ -1437,9 +1428,11 @@ class Tokenizer {
         segmentStart = this.index;
         continue;
       }
-      if (code === 10) {
+      if (code === 10 || code === 13) {
         throw new ParseError("Unterminated string literal");
       }
+      // ECMAScript permits unescaped LS and PS in string literals.
+      if (code === 0x2028 || code === 0x2029) this.line += 1;
       this.index += 1;
     }
     throw new ParseError("Unterminated string literal");
@@ -5389,16 +5382,7 @@ class Parser {
     type: TokenType;
     value: string;
     lineBreakBefore: boolean;
-    tokenizer: {
-      index: number;
-      currentType: TokenType;
-      currentValue: string;
-      currentLineBreakBefore: boolean;
-      lookaheadType: TokenType;
-      lookaheadValue: string;
-      lookaheadLineBreakBefore: boolean;
-      hasLookahead: boolean;
-    };
+    tokenizer: TokenizerSnapshot;
   } {
     return {
       type: this.currentType,
@@ -5412,16 +5396,7 @@ class Parser {
     type: TokenType;
     value: string;
     lineBreakBefore: boolean;
-    tokenizer: {
-      index: number;
-      currentType: TokenType;
-      currentValue: string;
-      currentLineBreakBefore: boolean;
-      lookaheadType: TokenType;
-      lookaheadValue: string;
-      lookaheadLineBreakBefore: boolean;
-      hasLookahead: boolean;
-    };
+    tokenizer: TokenizerSnapshot;
   }): void {
     this.tokenizer.restore(snapshot.tokenizer);
     this.currentType = snapshot.type;
@@ -5477,5 +5452,5 @@ function now(): number {
 }
 
 function stripLeadingHashbang(input: string): string {
-  return input.replace(/^#![^\r\n]*/, "");
+  return input.replace(/^#![^\r\n\u2028\u2029]*/, "");
 }

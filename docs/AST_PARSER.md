@@ -14,6 +14,8 @@ This interpreter ships with a zero-dependency JavaScript parser implemented in `
 
 - The tokenizer tracks `current` and `lookahead` token fields instead of allocating token objects.
 - `snapshot()`/`restore()` support limited backtracking (used for arrow lookahead).
+- ECMAScript whitespace, including a BOM, separates tokens. LF, CR, CRLF, U+2028 and U+2029 each count as one line break in comments and between tokens.
+- Quoted strings reject raw CR and LF. A backslash followed by a line break continues the string without adding a character. Literal U+2028 and U+2029 are preserved.
 - Minimal string and template escape handling; identifier scanning supports Unicode characters and `\u` escapes, but broader escape handling is intentionally limited.
 - Leading **Hashbang (`#!`)** lines are stripped in parser entry points (`parseModule`, `parseScript`).
 - **Numeric separators** (`1_000_000`) are automatically stripped before parsing numeric literals.
