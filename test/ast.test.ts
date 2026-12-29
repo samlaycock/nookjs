@@ -109,6 +109,59 @@ describe("AST", () => {
       });
     });
 
+    describe("Whitespace and line terminators", () => {
+      it("accepts a BOM and whitespace around ASCII, Unicode and escaped identifiers", () => {
+        const interpreter = new Interpreter();
+        expect(interpreter.evaluate("\uFEFF1\u00A0+\u00A02")).toBe(3);
+        expect(interpreter.evaluate("let\u2003café\v=\f1; café\u3000+\u202F2")).toBe(3);
+        expect(interpreter.evaluate("let a\u00A0= 1; \\u0061\uFEFF+2")).toBe(3);
+      });
+
+      const newlines = { LF: "\n", CR: "\r", CRLF: "\r\n", LS: "\u2028", PS: "\u2029" };
+      for (const [name, newline] of Object.entries(newlines)) {
+        it(`ends comments and counts ${name} once`, () => {
+          const ast = parseScript(`#!tool${newline}1;// note${newline}2;/*${newline}*/3;`);
+          expect(ast.body.map((statement) => statement.line)).toEqual([2, 3, 4]);
+        });
+
+        it(`recognizes ${name} in restricted productions`, () => {
+          const interpreter = new Interpreter();
+          expect(
+            interpreter.evaluate(`function f() { return/*${newline}*/1; } f();`),
+          ).toBeUndefined();
+          expect(() => parseScript(`throw${newline}1;`)).toThrow("Line terminator");
+        });
+
+        it(`handles a line continuation with ${name}`, () => {
+          const ast = parseScript(`'a\\${newline}b'; 2;`);
+          expect(ast.body[0]).toMatchObject({ expression: { value: "ab" }, line: 1 });
+          expect(ast.body[1]?.line).toBe(2);
+          expect(new Interpreter().evaluate("`a\\" + newline + "b`")).toBe("ab");
+        });
+      }
+
+      it("rejects unescaped CR and LF with or without an earlier escape", () => {
+        for (const newline of ["\n", "\r", "\r\n"]) {
+          expect(() => parseScript(`'a${newline}b'`)).toThrow("Unterminated string literal");
+          expect(() => parseScript(`"\\t${newline}b"`)).toThrow("Unterminated string literal");
+        }
+      });
+
+      it("preserves literal Unicode separators in strings and counts their lines", () => {
+        const ast = parseScript("'a\u2028b\u2029c'; 2;");
+        expect(ast.body[0]).toMatchObject({ expression: { value: "a\u2028b\u2029c" }, line: 1 });
+        expect(ast.body[1]?.line).toBe(3);
+      });
+
+      it("counts a line only once when parsing backtracks", () => {
+        expect(parseScript("(a,\nb);\n3;").body[1]?.line).toBe(3);
+      });
+
+      it("tracks lines inside a multiline template", () => {
+        expect(parseScript("`a\r\nb\u2028c`; 2;").body[1]?.line).toBe(3);
+      });
+    });
+
     describe("Control flow", () => {
       it("parses return with and without value", () => {
         const withValue = parseFirstStatement("function f(){ return 1; }");
